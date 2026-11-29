@@ -47,8 +47,10 @@
 #include <mrpt/ros2bridge/time.h>
 #include <mrpt/system/COutputLogger.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <memory>
 #include <mutex>
@@ -147,6 +149,33 @@ struct ExternalImuData
   bool valid = false;
 };
 
+// Course over ground of a straight RTK fixed track, as the initial INS azimuth
+struct GnssCourseTracker
+{
+  struct Point
+  {
+    double t = 0;  // [s] GNSS time
+    double east = 0;  // [m] local plane around (ref_lat, ref_lon)
+    double north = 0;
+  };
+  std::deque<Point> track;  // straight track, oldest first, points >= 0.1 m apart
+  double ref_lat = 0;  // [deg]
+  double ref_lon = 0;  // [deg]
+  double last_t = 0;  // [s] GNSS time of the last RTK fixed epoch
+  bool course_valid = false;  // the track is straight and long enough
+  double course_deg = 0;  // azimuth of the track [deg, CW from North]
+  double still_since = -1;  // [s] GNSS time since the antenna stands still, or -1
+  Point still_ref;  // position where it started standing still
+  bool waiting_logged = false;
+
+  void reset()
+  {
+    track.clear();
+    course_valid = false;
+    still_since = -1;
+  }
+};
+
 // Node state for managing INS alignment
 struct NovatelNodeState
 {
@@ -162,6 +191,16 @@ struct NovatelNodeState
   double external_imu_azimuth_deg_for_yaw_zero = 0.0;
   double manual_init_azimuth_deg = 0.0;
   double manual_init_azimuth_std_deg = 10.0;
+
+  // Initial azimuth from the course of a straight drive with RTK fixed, sent
+  // once the vehicle stops (for vehicles slower than the minimum kinematic
+  // alignment velocity of SPAN, 1.15 m/s). It replaces the manual and the
+  // external IMU azimuths:
+  bool init_azimuth_from_gnss_course = false;
+  double gnss_course_min_distance = 3.0;  // [m] straight track length
+  double gnss_course_max_lateral = 0.05;  // [m] max distance of the track points to its line
+  double gnss_course_azimuth_std_deg = 5.0;
+  GnssCourseTracker gnss_course;
 
   // Startup aiding, each sent once when the receiver still lacks it:
   bool approx_time_from_system_clock = false;
@@ -320,7 +359,8 @@ void checkAndSendAzimuth(NovatelNodeState& state, rclcpp::Node& node, rclcpp::Lo
     return;
   }
 
-  if (state.azimuth_sent)
+  // With the GNSS course, the azimuth is sent from the BESTPOS updates:
+  if (state.azimuth_sent || state.init_azimuth_from_gnss_course)
   {
     return;
   }
@@ -364,6 +404,145 @@ void checkAndSendAzimuth(NovatelNodeState& state, rclcpp::Node& node, rclcpp::Lo
   {
     RCLCPP_ERROR(logger, "Failed to send azimuth command");
   }
+}
+
+// Largest distance of the track points to the line through its end points [m]
+double maxLateralDeviation(const std::deque<GnssCourseTracker::Point>& track)
+{
+  const auto& a = track.front();
+  const auto& b = track.back();
+  const double de = b.east - a.east;
+  const double dn = b.north - a.north;
+  const double len = std::hypot(de, dn);
+  if (len < 1e-6)
+  {
+    return 0.0;
+  }
+  double max_dev = 0.0;
+  for (const auto& p : track)
+  {
+    const double dev = std::abs((p.east - a.east) * dn - (p.north - a.north) * de) / len;
+    max_dev = std::max(max_dev, dev);
+  }
+  return max_dev;
+}
+
+// While the INS waits for its azimuth: tracks the RTK fixed positions and, once
+// a straight track is long enough and the vehicle then stands still for 1 s,
+// sends its course as the initial azimuth. The vehicle must drive forward, and
+// keep still (no turning) during the coarse alignment that follows (~30 s).
+void updateGnssCourse(
+    NovatelNodeState& state, const mrpt::obs::gnss::Message_NV_OEM6_BESTPOS& bestpos,
+    rclcpp::Logger& logger)
+{
+  using namespace mrpt::obs::gnss;
+
+  constexpr double EARTH_RADIUS = 6378137.0;  // [m]
+  constexpr double MIN_POINT_SPACING = 0.10;  // [m] between track points
+  constexpr double STILL_RADIUS = 0.03;  // [m]
+  constexpr double STILL_TIME = 1.0;  // [s]
+  constexpr double MAX_GAP = 0.5;  // [s] between RTK fixed epochs
+
+  std::lock_guard<std::mutex> lock(state.mutex);
+  auto& c = state.gnss_course;
+
+  if (!state.init_azimuth_from_gnss_course || state.azimuth_sent ||
+      (state.last_ins_status != InsStatus::INS_ALIGNING &&
+       state.last_ins_status != InsStatus::INS_WAITING_AZIMUTH))
+  {
+    c.reset();
+    return;
+  }
+  if (!c.waiting_logged)
+  {
+    RCLCPP_INFO(
+        logger,
+        "INS waiting for its azimuth: drive forward in a straight line for %.1f m with RTK "
+        "fixed, then stop and keep still (no turning) for ~30 s",
+        state.gnss_course_min_distance);
+    c.waiting_logged = true;
+  }
+
+  const auto type = bestpos.fields.position_type;
+  const bool rtk_fixed =
+      bestpos.fields.solution_stat == nv_oem6_solution_status::SOL_COMPUTED &&
+      (type == nv_oem6_position_type::NARROW_INT || type == nv_oem6_position_type::WIDE_INT ||
+       type == nv_oem6_position_type::L1_INT);
+  const double t = bestpos.fields.header.week * 604800.0 + bestpos.fields.header.ms_in_week * 1e-3;
+  if (!rtk_fixed || (!c.track.empty() && t - c.last_t > MAX_GAP))
+  {
+    c.reset();
+  }
+  if (!rtk_fixed)
+  {
+    return;
+  }
+  c.last_t = t;
+
+  if (c.track.empty())
+  {
+    c.ref_lat = bestpos.fields.lat;
+    c.ref_lon = bestpos.fields.lon;
+  }
+  GnssCourseTracker::Point p;
+  p.t = t;
+  p.east = mrpt::DEG2RAD(bestpos.fields.lon - c.ref_lon) * EARTH_RADIUS *
+           std::cos(mrpt::DEG2RAD(c.ref_lat));
+  p.north = mrpt::DEG2RAD(bestpos.fields.lat - c.ref_lat) * EARTH_RADIUS;
+
+  if (c.track.empty() ||
+      std::hypot(p.east - c.track.back().east, p.north - c.track.back().north) >= MIN_POINT_SPACING)
+  {
+    // Moving: extend the track, dropping its oldest points while it is not straight
+    c.track.push_back(p);
+    c.still_since = -1;
+    while (c.track.size() > 2 && maxLateralDeviation(c.track) > state.gnss_course_max_lateral)
+    {
+      c.track.pop_front();
+    }
+    const double de = c.track.back().east - c.track.front().east;
+    const double dn = c.track.back().north - c.track.front().north;
+    c.course_valid = std::hypot(de, dn) >= state.gnss_course_min_distance;
+    if (c.course_valid)
+    {
+      c.course_deg = mrpt::RAD2DEG(std::atan2(de, dn));
+      if (c.course_deg < 0)
+      {
+        c.course_deg += 360.0;
+      }
+    }
+    return;
+  }
+
+  // Not moving (yet): stands still once within STILL_RADIUS for STILL_TIME
+  if (c.still_since < 0 ||
+      std::hypot(p.east - c.still_ref.east, p.north - c.still_ref.north) > STILL_RADIUS)
+  {
+    c.still_since = t;
+    c.still_ref = p;
+    return;
+  }
+  if (!c.course_valid || t - c.still_since < STILL_TIME)
+  {
+    return;
+  }
+
+  RCLCPP_INFO(
+      logger, "GNSS course of the last %.1f m straight track: %.2f deg",
+      std::hypot(
+          c.track.back().east - c.track.front().east, c.track.back().north - c.track.front().north),
+      c.course_deg);
+  if (sendAzimuthToNovatel(state, c.course_deg, state.gnss_course_azimuth_std_deg, logger))
+  {
+    state.azimuth_sent = true;
+    c.waiting_logged = false;
+    RCLCPP_INFO(logger, "Keep the vehicle still (no turning) during the INS coarse alignment");
+  }
+  else
+  {
+    RCLCPP_ERROR(logger, "Failed to send azimuth command");
+  }
+  c.reset();
 }
 
 struct NovatelPublishers
@@ -908,6 +1087,10 @@ int main(int argc, char** argv)
     node->declare_parameter("approx_time_from_system_clock", false);
     node->declare_parameter("approx_position", "");  // "lat_deg lon_deg height_m"
     node->declare_parameter("ins_positions_before_gnss_fix", false);
+    node->declare_parameter("init_azimuth_from_gnss_course", false);
+    node->declare_parameter("gnss_course_min_distance", 3.0);
+    node->declare_parameter("gnss_course_max_lateral", 0.05);
+    node->declare_parameter("gnss_course_azimuth_std_deg", 5.0);
 
     // Get parameters
     std::string external_imu_topic = node->get_parameter("external_imu_topic").as_string();
@@ -938,6 +1121,21 @@ int main(int argc, char** argv)
     }
     state.ins_positions_before_gnss_fix =
         node->get_parameter("ins_positions_before_gnss_fix").as_bool();
+    state.init_azimuth_from_gnss_course =
+        node->get_parameter("init_azimuth_from_gnss_course").as_bool();
+    state.gnss_course_min_distance = node->get_parameter("gnss_course_min_distance").as_double();
+    state.gnss_course_max_lateral = node->get_parameter("gnss_course_max_lateral").as_double();
+    state.gnss_course_azimuth_std_deg =
+        node->get_parameter("gnss_course_azimuth_std_deg").as_double();
+    if (state.init_azimuth_from_gnss_course)
+    {
+      RCLCPP_INFO(
+          logger,
+          "Initial INS azimuth from the GNSS course: straight track >= %.1f m (max lateral "
+          "deviation %.2f m), std %.1f deg",
+          state.gnss_course_min_distance, state.gnss_course_max_lateral,
+          state.gnss_course_azimuth_std_deg);
+    }
 
     // Parse manual azimuth parameter
     std::string az_str = node->get_parameter("novatel_init_azimuth").as_string();
@@ -1183,6 +1381,7 @@ int main(int argc, char** argv)
           }
         }
         sendStartupAiding(state, bestpos, logger);
+        updateGnssCourse(state, bestpos, logger);
 
         if (bestpos.fields.solution_stat != last_sol_stat ||
             bestpos.fields.position_type != last_pos_type)

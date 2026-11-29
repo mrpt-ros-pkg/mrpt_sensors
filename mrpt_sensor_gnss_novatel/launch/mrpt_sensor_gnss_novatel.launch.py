@@ -119,6 +119,30 @@ def generate_launch_description():
             description='Manual initial azimuth: "azimuth_deg std_deg". '
                         'Used if external IMU not available/fresh.'
         ),
+        DeclareLaunchArgument(
+            'init_azimuth_from_gnss_course',
+            default_value='false',
+            description='If true, the initial azimuth is the course of a straight forward '
+                        'drive with RTK fixed, sent when the vehicle stops after it (then keep '
+                        'it still, no turning, during the ~30 s coarse alignment). For vehicles '
+                        'slower than the SPAN kinematic alignment (1.15 m/s minimum). It '
+                        'replaces the manual and external IMU azimuths.'
+        ),
+        DeclareLaunchArgument(
+            'gnss_course_min_distance',
+            default_value='3.0',
+            description='Minimum length (m) of the straight track for the GNSS course.'
+        ),
+        DeclareLaunchArgument(
+            'gnss_course_max_lateral',
+            default_value='0.05',
+            description='Maximum distance (m) of the track points to its straight line.'
+        ),
+        DeclareLaunchArgument(
+            'gnss_course_azimuth_std_deg',
+            default_value='5.0',
+            description='Standard deviation (deg) sent with the GNSS course azimuth.'
+        ),
 
         # STARTUP AIDING (each sent once, only if the receiver lacks it):
         # --------------------------------------------
@@ -276,6 +300,14 @@ def generate_launch_description():
                 {'alignment_mode': LaunchConfiguration('alignment_mode')},
                 {'novatel_init_azimuth': LaunchConfiguration(
                     'novatel_init_azimuth')},
+                {'init_azimuth_from_gnss_course': LaunchConfiguration(
+                    'init_azimuth_from_gnss_course')},
+                {'gnss_course_min_distance': LaunchConfiguration(
+                    'gnss_course_min_distance')},
+                {'gnss_course_max_lateral': LaunchConfiguration(
+                    'gnss_course_max_lateral')},
+                {'gnss_course_azimuth_std_deg': LaunchConfiguration(
+                    'gnss_course_azimuth_std_deg')},
 
                 # Startup aiding:
                 {'approx_time_from_system_clock': LaunchConfiguration(
