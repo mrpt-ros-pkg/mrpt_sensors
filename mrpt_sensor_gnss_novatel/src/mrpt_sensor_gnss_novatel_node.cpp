@@ -54,6 +54,7 @@
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <memory>
 #include <mutex>
+#include <nav_msgs/msg/odometry.hpp>
 #include <novatel_oem6_msgs/msg/bestpos.hpp>
 #include <novatel_oem6_msgs/msg/detail/inscovs__struct.hpp>
 #include <novatel_oem6_msgs/msg/detail/inspvas__struct.hpp>
@@ -149,6 +150,22 @@ struct ExternalImuData
   bool valid = false;
 };
 
+// Rotation integrated from gyro samples [rad]. Only used to tell whether the
+// vehicle turned between two instants (small angles, mostly about one axis).
+struct GyroTurn
+{
+  double x = 0;
+  double y = 0;
+  double z = 0;
+};
+
+// Angle [deg] turned between two GyroTurn readings
+double turnBetweenDeg(const GyroTurn& a, const GyroTurn& b)
+{
+  return mrpt::RAD2DEG(
+      std::sqrt(mrpt::square(b.x - a.x) + mrpt::square(b.y - a.y) + mrpt::square(b.z - a.z)));
+}
+
 // Course over ground of a straight RTK fixed track, as the initial INS azimuth
 struct GnssCourseTracker
 {
@@ -157,6 +174,7 @@ struct GnssCourseTracker
     double t = 0;  // [s] GNSS time
     double east = 0;  // [m] local plane around (ref_lat, ref_lon)
     double north = 0;
+    GyroTurn turn;  // gyro rotation integrated up to this point
   };
   std::deque<Point> track;  // straight track, oldest first, points >= 0.1 m apart
   double ref_lat = 0;  // [deg]
@@ -167,12 +185,32 @@ struct GnssCourseTracker
   double still_since = -1;  // [s] GNSS time since the antenna stands still, or -1
   Point still_ref;  // position where it started standing still
   bool waiting_logged = false;
+  bool ready_logged = false;
+
+  // Gyro rotation, integrated continuously from the external IMU:
+  GyroTurn gyro;
+  double gyro_last_stamp = 0;  // [s] stamp of the last gyro sample, 0 if none
+  double gyro_rx_time = 0;  // [s, wall clock] reception of the last gyro sample
+
+  // Forward speed of the vehicle, from the optional odometry topic:
+  double odom_speed = 0;  // [m/s]
+  double odom_rx_time = 0;  // [s, wall clock] reception of the last odometry, 0 if none
+
+  // Last azimuth sent, re-sent if the INS restarts its alignment while the
+  // vehicle has neither moved nor turned since then:
+  bool has_sent = false;
+  double sent_course_deg = 0;
+  double sent_lat = 0;  // [deg] antenna position when it was sent
+  double sent_lon = 0;
+  GyroTurn sent_turn;
+  double sent_wall_time = 0;  // [s, wall clock]
 
   void reset()
   {
     track.clear();
     course_valid = false;
     still_since = -1;
+    ready_logged = false;
   }
 };
 
@@ -192,14 +230,17 @@ struct NovatelNodeState
   double manual_init_azimuth_deg = 0.0;
   double manual_init_azimuth_std_deg = 10.0;
 
-  // Initial azimuth from the course of a straight drive with RTK fixed, sent
-  // once the vehicle stops (for vehicles slower than the minimum kinematic
+  // Initial azimuth from the course of a straight forward drive with RTK fixed,
+  // sent once the vehicle stops (for vehicles slower than the minimum kinematic
   // alignment velocity of SPAN, 1.15 m/s). It replaces the manual and the
-  // external IMU azimuths:
+  // external IMU azimuths. The external IMU gyros (if any) reject turns, and
+  // the odometry (if any) rejects driving backward or turning in place:
   bool init_azimuth_from_gnss_course = false;
   double gnss_course_min_distance = 3.0;  // [m] straight track length
-  double gnss_course_max_lateral = 0.05;  // [m] max distance of the track points to its line
+  double gnss_course_max_lateral = 0.03;  // [m] max distance of the track points to its line
   double gnss_course_azimuth_std_deg = 5.0;
+  bool gnss_course_use_gyro = false;  // external IMU topic set
+  bool gnss_course_use_odometry = false;  // odometry topic set
   GnssCourseTracker gnss_course;
 
   // Startup aiding, each sent once when the receiver still lacks it:
@@ -427,9 +468,26 @@ double maxLateralDeviation(const std::deque<GnssCourseTracker::Point>& track)
   return max_dev;
 }
 
+// Position [m] of (lat, lon) in a local east/north plane around (lat0, lon0)
+// [deg]: accurate enough within a few hundred meters.
+void localEastNorth(double lat0, double lon0, double lat, double lon, double& east, double& north)
+{
+  constexpr double EARTH_RADIUS = 6378137.0;  // [m]
+  east = mrpt::DEG2RAD(lon - lon0) * EARTH_RADIUS * std::cos(mrpt::DEG2RAD(lat0));
+  north = mrpt::DEG2RAD(lat - lat0) * EARTH_RADIUS;
+}
+
+double trackLength(const std::deque<GnssCourseTracker::Point>& track)
+{
+  return std::hypot(
+      track.back().east - track.front().east, track.back().north - track.front().north);
+}
+
 // While the INS waits for its azimuth: tracks the RTK fixed positions and, once
-// a straight track is long enough and the vehicle then stands still for 1 s,
-// sends its course as the initial azimuth. The vehicle must drive forward, and
+// a straight forward track is long enough and the vehicle then stands still for
+// 1 s, sends its course as the initial azimuth. The track keeps only the newest
+// points that are on a straight line, with the vehicle heading unchanged since
+// them (external IMU gyros) and driving forward (odometry). The vehicle must
 // keep still (no turning) during the coarse alignment that follows (~30 s).
 void updateGnssCourse(
     NovatelNodeState& state, const mrpt::obs::gnss::Message_NV_OEM6_BESTPOS& bestpos,
@@ -437,22 +495,85 @@ void updateGnssCourse(
 {
   using namespace mrpt::obs::gnss;
 
-  constexpr double EARTH_RADIUS = 6378137.0;  // [m]
   constexpr double MIN_POINT_SPACING = 0.10;  // [m] between track points
-  constexpr double STILL_RADIUS = 0.03;  // [m]
+  constexpr double MAX_TRACK_LENGTH = 30.0;  // [m]
+  constexpr double STILL_RADIUS = 0.05;  // [m] of the antenna, around where it stopped
+  constexpr double MAX_STILL_SPEED = 0.02;  // [m/s] from odometry
   constexpr double STILL_TIME = 1.0;  // [s]
+  constexpr double MAX_STOP_DELAY = 2.0;  // [s] from the last track point to the stop
   constexpr double MAX_GAP = 0.5;  // [s] between RTK fixed epochs
+  constexpr double MAX_TURN_DEG = 2.0;  // vehicle rotation since the track start
+  constexpr double MAX_STILL_TURN_DEG = 0.5;  // vehicle rotation while standing still
+  constexpr double MIN_FORWARD_SPEED = 0.05;  // [m/s] from odometry
+  constexpr double MAX_SENSOR_AGE = 0.5;  // [s] of the gyro and odometry data
+  constexpr double ALIGNMENT_RETRY_TIME = 120.0;  // [s] still aligning after the azimuth
 
   std::lock_guard<std::mutex> lock(state.mutex);
   auto& c = state.gnss_course;
 
-  if (!state.init_azimuth_from_gnss_course || state.azimuth_sent ||
-      (state.last_ins_status != InsStatus::INS_ALIGNING &&
-       state.last_ins_status != InsStatus::INS_WAITING_AZIMUTH))
+  if (!state.init_azimuth_from_gnss_course)
+  {
+    return;
+  }
+  if (state.last_ins_status != InsStatus::INS_ALIGNING &&
+      state.last_ins_status != InsStatus::INS_WAITING_AZIMUTH)
   {
     c.reset();
     return;
   }
+  const double now = mrpt::Clock::nowDouble();
+  if (state.azimuth_sent)
+  {
+    if (now - c.sent_wall_time < ALIGNMENT_RETRY_TIME)
+    {
+      return;
+    }
+    RCLCPP_WARN(
+        logger, "INS still aligning %.0f s after its azimuth: a new one will be sent",
+        ALIGNMENT_RETRY_TIME);
+    state.azimuth_sent = false;
+  }
+
+  const auto type = bestpos.fields.position_type;
+  const bool rtk_fixed =
+      bestpos.fields.solution_stat == nv_oem6_solution_status::SOL_COMPUTED &&
+      (type == nv_oem6_position_type::NARROW_INT || type == nv_oem6_position_type::WIDE_INT ||
+       type == nv_oem6_position_type::L1_INT);
+  if (!rtk_fixed)
+  {
+    return;  // a long enough gap of RTK fixed epochs resets the track below
+  }
+  const double t = bestpos.fields.header.week * 604800.0 + bestpos.fields.header.ms_in_week * 1e-3;
+  if (!c.track.empty() && t - c.last_t > MAX_GAP)
+  {
+    c.reset();
+  }
+  c.last_t = t;
+
+  const bool gyro_ok = !state.gnss_course_use_gyro || now - c.gyro_rx_time < MAX_SENSOR_AGE;
+  const bool odom_ok = !state.gnss_course_use_odometry || now - c.odom_rx_time < MAX_SENSOR_AGE;
+
+  // The INS restarted its alignment: re-send the last azimuth if the vehicle has
+  // neither moved nor turned since it was sent.
+  if (c.has_sent)
+  {
+    double de = 0;
+    double dn = 0;
+    localEastNorth(c.sent_lat, c.sent_lon, bestpos.fields.lat, bestpos.fields.lon, de, dn);
+    if (gyro_ok && std::hypot(de, dn) <= STILL_RADIUS &&
+        turnBetweenDeg(c.sent_turn, c.gyro) <= MAX_TURN_DEG)
+    {
+      RCLCPP_INFO(logger, "Re-sending the GNSS course azimuth: %.2f deg", c.sent_course_deg);
+      if (sendAzimuthToNovatel(state, c.sent_course_deg, state.gnss_course_azimuth_std_deg, logger))
+      {
+        state.azimuth_sent = true;
+        c.sent_wall_time = now;
+      }
+      return;
+    }
+    c.has_sent = false;
+  }
+
   if (!c.waiting_logged)
   {
     RCLCPP_INFO(
@@ -462,22 +583,15 @@ void updateGnssCourse(
         state.gnss_course_min_distance);
     c.waiting_logged = true;
   }
-
-  const auto type = bestpos.fields.position_type;
-  const bool rtk_fixed =
-      bestpos.fields.solution_stat == nv_oem6_solution_status::SOL_COMPUTED &&
-      (type == nv_oem6_position_type::NARROW_INT || type == nv_oem6_position_type::WIDE_INT ||
-       type == nv_oem6_position_type::L1_INT);
-  const double t = bestpos.fields.header.week * 604800.0 + bestpos.fields.header.ms_in_week * 1e-3;
-  if (!rtk_fixed || (!c.track.empty() && t - c.last_t > MAX_GAP))
+  if (!gyro_ok || !odom_ok)
   {
+    static rclcpp::Clock throttle_clock;
+    RCLCPP_WARN_THROTTLE(
+        logger, throttle_clock, 10000, "GNSS course: no recent %s data, track discarded",
+        gyro_ok ? "odometry" : "external IMU");
     c.reset();
-  }
-  if (!rtk_fixed)
-  {
     return;
   }
-  c.last_t = t;
 
   if (c.track.empty())
   {
@@ -486,62 +600,89 @@ void updateGnssCourse(
   }
   GnssCourseTracker::Point p;
   p.t = t;
-  p.east = mrpt::DEG2RAD(bestpos.fields.lon - c.ref_lon) * EARTH_RADIUS *
-           std::cos(mrpt::DEG2RAD(c.ref_lat));
-  p.north = mrpt::DEG2RAD(bestpos.fields.lat - c.ref_lat) * EARTH_RADIUS;
+  p.turn = c.gyro;
+  localEastNorth(c.ref_lat, c.ref_lon, bestpos.fields.lat, bestpos.fields.lon, p.east, p.north);
 
-  if (c.track.empty() ||
-      std::hypot(p.east - c.track.back().east, p.north - c.track.back().north) >= MIN_POINT_SPACING)
+  const bool moved =
+      c.track.empty() ||
+      std::hypot(p.east - c.track.back().east, p.north - c.track.back().north) >= MIN_POINT_SPACING;
+  if (moved)
   {
-    // Moving: extend the track, dropping its oldest points while it is not straight
+    if (state.gnss_course_use_odometry && c.odom_speed < MIN_FORWARD_SPEED)
+    {
+      c.reset();  // driving backward or turning in place
+      return;
+    }
     c.track.push_back(p);
     c.still_since = -1;
-    while (c.track.size() > 2 && maxLateralDeviation(c.track) > state.gnss_course_max_lateral)
-    {
-      c.track.pop_front();
-    }
-    const double de = c.track.back().east - c.track.front().east;
-    const double dn = c.track.back().north - c.track.front().north;
-    c.course_valid = std::hypot(de, dn) >= state.gnss_course_min_distance;
-    if (c.course_valid)
-    {
-      c.course_deg = mrpt::RAD2DEG(std::atan2(de, dn));
-      if (c.course_deg < 0)
-      {
-        c.course_deg += 360.0;
-      }
-    }
-    return;
   }
-
-  // Not moving (yet): stands still once within STILL_RADIUS for STILL_TIME
-  if (c.still_since < 0 ||
+  else if (
+      c.still_since < 0 ||
+      (state.gnss_course_use_odometry && std::abs(c.odom_speed) > MAX_STILL_SPEED) ||
+      turnBetweenDeg(c.still_ref.turn, c.gyro) > MAX_STILL_TURN_DEG ||
       std::hypot(p.east - c.still_ref.east, p.north - c.still_ref.north) > STILL_RADIUS)
   {
     c.still_since = t;
     c.still_ref = p;
+  }
+
+  // Keep only the newest straight part, with no turn since its first point:
+  while (c.track.size() > 1 && (maxLateralDeviation(c.track) > state.gnss_course_max_lateral ||
+                                turnBetweenDeg(c.track.front().turn, c.gyro) > MAX_TURN_DEG ||
+                                trackLength(c.track) > MAX_TRACK_LENGTH))
+  {
+    c.track.pop_front();
+  }
+  c.course_valid = c.track.size() > 1 && trackLength(c.track) >= state.gnss_course_min_distance;
+  if (!c.course_valid)
+  {
+    c.ready_logged = false;
     return;
   }
-  if (!c.course_valid || t - c.still_since < STILL_TIME)
+  const double de = c.track.back().east - c.track.front().east;
+  const double dn = c.track.back().north - c.track.front().north;
+  c.course_deg = mrpt::RAD2DEG(std::atan2(de, dn));
+  if (c.course_deg < 0)
   {
+    c.course_deg += 360.0;
+  }
+  if (!c.ready_logged)
+  {
+    RCLCPP_INFO(
+        logger, "GNSS course ready (%.1f m straight track, %.1f deg): stop and keep still",
+        trackLength(c.track), c.course_deg);
+    c.ready_logged = true;
+  }
+
+  // Send once stopped for STILL_TIME, right after the track:
+  if (c.still_since < 0 || t - c.still_since < STILL_TIME)
+  {
+    return;
+  }
+  if (c.still_since - c.track.back().t > MAX_STOP_DELAY)
+  {
+    RCLCPP_INFO(logger, "GNSS course: the stop came too late after the track, drive again");
+    c.reset();
     return;
   }
 
   RCLCPP_INFO(
-      logger, "GNSS course of the last %.1f m straight track: %.2f deg",
-      std::hypot(
-          c.track.back().east - c.track.front().east, c.track.back().north - c.track.front().north),
+      logger, "GNSS course of the last %.1f m straight track: %.2f deg", trackLength(c.track),
       c.course_deg);
-  if (sendAzimuthToNovatel(state, c.course_deg, state.gnss_course_azimuth_std_deg, logger))
-  {
-    state.azimuth_sent = true;
-    c.waiting_logged = false;
-    RCLCPP_INFO(logger, "Keep the vehicle still (no turning) during the INS coarse alignment");
-  }
-  else
+  if (!sendAzimuthToNovatel(state, c.course_deg, state.gnss_course_azimuth_std_deg, logger))
   {
     RCLCPP_ERROR(logger, "Failed to send azimuth command");
+    return;  // retried on the next epoch
   }
+  state.azimuth_sent = true;
+  c.waiting_logged = false;
+  c.has_sent = true;
+  c.sent_course_deg = c.course_deg;
+  c.sent_lat = bestpos.fields.lat;
+  c.sent_lon = bestpos.fields.lon;
+  c.sent_turn = c.gyro;
+  c.sent_wall_time = now;
+  RCLCPP_INFO(logger, "Keep the vehicle still (no turning) during the INS coarse alignment");
   c.reset();
 }
 
@@ -1093,9 +1234,20 @@ int main(int argc, char** argv)
     node->declare_parameter("approx_position", "");  // "lat_deg lon_deg height_m"
     node->declare_parameter("ins_positions_before_gnss_fix", false);
     node->declare_parameter("init_azimuth_from_gnss_course", false);
-    node->declare_parameter("gnss_course_min_distance", 3.0);
-    node->declare_parameter("gnss_course_max_lateral", 0.05);
-    node->declare_parameter("gnss_course_azimuth_std_deg", 5.0);
+    node->declare_parameter("gnss_course_odometry_topic", "");
+
+    // Numbers that may come as "3" or "3.0" (e.g. from launch arguments):
+    const auto declare_number = [&node](const std::string& name, double defaultValue)
+    {
+      rcl_interfaces::msg::ParameterDescriptor desc;
+      desc.dynamic_typing = true;
+      const auto& v = node->declare_parameter(name, rclcpp::ParameterValue(defaultValue), desc);
+      if (v.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER)
+      {
+        return static_cast<double>(v.get<int64_t>());
+      }
+      return v.get<double>();
+    };
 
     // Get parameters
     std::string external_imu_topic = node->get_parameter("external_imu_topic").as_string();
@@ -1128,18 +1280,15 @@ int main(int argc, char** argv)
         node->get_parameter("ins_positions_before_gnss_fix").as_bool();
     state.init_azimuth_from_gnss_course =
         node->get_parameter("init_azimuth_from_gnss_course").as_bool();
-    state.gnss_course_min_distance = node->get_parameter("gnss_course_min_distance").as_double();
-    state.gnss_course_max_lateral = node->get_parameter("gnss_course_max_lateral").as_double();
-    state.gnss_course_azimuth_std_deg =
-        node->get_parameter("gnss_course_azimuth_std_deg").as_double();
+    state.gnss_course_min_distance = declare_number("gnss_course_min_distance", 3.0);
+    state.gnss_course_max_lateral = declare_number("gnss_course_max_lateral", 0.03);
+    state.gnss_course_azimuth_std_deg = declare_number("gnss_course_azimuth_std_deg", 5.0);
+    const std::string gnss_course_odometry_topic =
+        node->get_parameter("gnss_course_odometry_topic").as_string();
     if (state.init_azimuth_from_gnss_course)
     {
-      RCLCPP_INFO(
-          logger,
-          "Initial INS azimuth from the GNSS course: straight track >= %.1f m (max lateral "
-          "deviation %.2f m), std %.1f deg",
-          state.gnss_course_min_distance, state.gnss_course_max_lateral,
-          state.gnss_course_azimuth_std_deg);
+      state.gnss_course_use_gyro = !external_imu_topic.empty();
+      state.gnss_course_use_odometry = !gnss_course_odometry_topic.empty();
     }
 
     // Parse manual azimuth parameter
@@ -1168,6 +1317,22 @@ int main(int argc, char** argv)
           {
             std::lock_guard<std::mutex> lock(state.mutex);
 
+            // Gyro rotation, to reject turns in the GNSS course azimuth:
+            if (state.gnss_course_use_gyro)
+            {
+              auto& c = state.gnss_course;
+              const double stamp = rclcpp::Time(msg->header.stamp).seconds();
+              const double dt = stamp - c.gyro_last_stamp;
+              if (c.gyro_last_stamp > 0 && dt > 0 && dt < 0.1)
+              {
+                c.gyro.x += msg->angular_velocity.x * dt;
+                c.gyro.y += msg->angular_velocity.y * dt;
+                c.gyro.z += msg->angular_velocity.z * dt;
+              }
+              c.gyro_last_stamp = stamp;
+              c.gyro_rx_time = mrpt::Clock::nowDouble();
+            }
+
             // Check if orientation is valid
             if (msg->orientation_covariance[0] < 0)
             {
@@ -1195,6 +1360,20 @@ int main(int argc, char** argv)
             RCLCPP_DEBUG(
                 logger, "External IMU azimuth: %.2f deg (std: %.2f deg)",
                 state.external_imu.azimuth_deg, state.external_imu.azimuth_std_deg);
+          });
+    }
+
+    // Forward speed, to reject driving backward in the GNSS course azimuth:
+    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub;
+    if (state.gnss_course_use_odometry)
+    {
+      odom_sub = node->create_subscription<nav_msgs::msg::Odometry>(
+          gnss_course_odometry_topic, rclcpp::SensorDataQoS(),
+          [&state](const nav_msgs::msg::Odometry::SharedPtr msg)
+          {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.gnss_course.odom_speed = msg->twist.twist.linear.x;
+            state.gnss_course.odom_rx_time = mrpt::Clock::nowDouble();
           });
     }
 
@@ -1479,6 +1658,69 @@ int main(int argc, char** argv)
       RCLCPP_WARN(logger, "Could not get GPS interface - runtime commands disabled");
     }
 
+    // Check the GNSS course options: on error, it is disabled (the manual or the
+    // external IMU azimuth is used instead).
+    if (state.init_azimuth_from_gnss_course)
+    {
+      // The azimuth refers to the SPAN frame +Y axis, which is the vehicle
+      // forward axis only with no Z rotation in VEHICLEBODYROTATION:
+      const std::string body_rot = node->get_parameter("novatel_veh_body_rotation").as_string();
+      double rot_x = 0;
+      double rot_y = 0;
+      double rot_z = 0;
+      std::string problem;
+      if (state.gnss_course_min_distance < 1.0)
+      {
+        problem = "'gnss_course_min_distance' must be >= 1 m";
+      }
+      else if (state.gnss_course_max_lateral <= 0)
+      {
+        problem = "'gnss_course_max_lateral' must be > 0";
+      }
+      else if (
+          state.gnss_course_azimuth_std_deg < 0.0002778 || state.gnss_course_azimuth_std_deg > 45.0)
+      {
+        problem = "'gnss_course_azimuth_std_deg' must be within [0.0002778, 45] deg";
+      }
+      else if (
+          sscanf(body_rot.c_str(), "%lf %lf %lf", &rot_x, &rot_y, &rot_z) != 3 ||
+          std::abs(rot_z) > 1e-6)
+      {
+        problem =
+            "it needs the SPAN +Y axis forward, i.e. a zero Z angle in "
+            "'novatel_veh_body_rotation' (got '" +
+            body_rot + "')";
+      }
+      if (!problem.empty())
+      {
+        RCLCPP_ERROR(logger, "init_azimuth_from_gnss_course disabled: %s", problem.c_str());
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.init_azimuth_from_gnss_course = false;
+        state.gnss_course_use_gyro = false;
+        state.gnss_course_use_odometry = false;
+      }
+      else
+      {
+        RCLCPP_INFO(
+            logger,
+            "Initial INS azimuth from the GNSS course: straight forward track >= %.1f m (max "
+            "lateral deviation %.2f m), std %.1f deg",
+            state.gnss_course_min_distance, state.gnss_course_max_lateral,
+            state.gnss_course_azimuth_std_deg);
+        if (!state.gnss_course_use_gyro)
+        {
+          RCLCPP_WARN(
+              logger, "No 'external_imu_topic': turns after the straight drive go undetected");
+        }
+        if (!state.gnss_course_use_odometry)
+        {
+          RCLCPP_WARN(
+              logger,
+              "No 'gnss_course_odometry_topic': driving backward goes undetected (180 deg error)");
+        }
+      }
+    }
+
     // NTRIP corrections, forwarded in their own thread so neither a slow
     // caster nor a lost link delays the GNSS data:
     mrpt_sensors::NtripForwarder::Parameters ntrip_params;
@@ -1492,20 +1734,8 @@ int main(int argc, char** argv)
         node->declare_parameter<std::string>("ntrip_mount_point", "ALME00ESP0");
     ntrip_params.caster.user = node->declare_parameter<std::string>("ntrip_user", "");
     ntrip_params.caster.password = node->declare_parameter<std::string>("ntrip_password", "");
-    // Accept both "10" and "10.0" for times in seconds:
-    const auto declare_seconds = [&node](const std::string& name, double defaultValue)
-    {
-      rcl_interfaces::msg::ParameterDescriptor desc;
-      desc.dynamic_typing = true;
-      const auto& v = node->declare_parameter(name, rclcpp::ParameterValue(defaultValue), desc);
-      if (v.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER)
-      {
-        return static_cast<double>(v.get<int64_t>());
-      }
-      return v.get<double>();
-    };
-    ntrip_params.stream_timeout = declare_seconds("ntrip_stream_timeout", 10.0);
-    ntrip_params.reconnect_delay = declare_seconds("ntrip_reconnect_delay", 5.0);
+    ntrip_params.stream_timeout = declare_number("ntrip_stream_timeout", 10.0);
+    ntrip_params.reconnect_delay = declare_number("ntrip_reconnect_delay", 5.0);
     ntrip_params.send_gga = node->declare_parameter("ntrip_send_gga", true);
 
     std::unique_ptr<mrpt_sensors::NtripForwarder> ntrip;

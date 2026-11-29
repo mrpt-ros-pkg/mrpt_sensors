@@ -126,7 +126,15 @@ def generate_launch_description():
                         'drive with RTK fixed, sent when the vehicle stops after it (then keep '
                         'it still, no turning, during the ~30 s coarse alignment). For vehicles '
                         'slower than the SPAN kinematic alignment (1.15 m/s minimum). It '
-                        'replaces the manual and external IMU azimuths.'
+                        'replaces the manual and external IMU azimuths. Set external_imu_topic '
+                        '(its gyros reject turns) and gnss_course_odometry_topic (rejects '
+                        'driving backward). Needs SPAN +Y forward (no Z body rotation).'
+        ),
+        DeclareLaunchArgument(
+            'gnss_course_odometry_topic',
+            default_value='',
+            description='nav_msgs/Odometry topic whose forward speed (twist.linear.x) must be '
+                        'positive along the GNSS course track. Empty: not checked.'
         ),
         DeclareLaunchArgument(
             'gnss_course_min_distance',
@@ -135,7 +143,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'gnss_course_max_lateral',
-            default_value='0.05',
+            default_value='0.03',
             description='Maximum distance (m) of the track points to its straight line.'
         ),
         DeclareLaunchArgument(
@@ -302,6 +310,8 @@ def generate_launch_description():
                     'novatel_init_azimuth')},
                 {'init_azimuth_from_gnss_course': LaunchConfiguration(
                     'init_azimuth_from_gnss_course')},
+                {'gnss_course_odometry_topic': LaunchConfiguration(
+                    'gnss_course_odometry_topic')},
                 {'gnss_course_min_distance': LaunchConfiguration(
                     'gnss_course_min_distance')},
                 {'gnss_course_max_lateral': LaunchConfiguration(

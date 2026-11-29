@@ -26,6 +26,7 @@
   <depend>mrpt_hwdrivers</depend>
   <depend>mrpt_libros_bridge</depend>
   <depend>novatel_oem6_msgs</depend>
+  <depend>nav_msgs</depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_cmake_xmllint</test_depend>
