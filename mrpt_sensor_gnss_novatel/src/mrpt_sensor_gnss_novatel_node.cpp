@@ -1059,6 +1059,11 @@ setup_cmd22 = LOG USB1 RXSTATUSB ONTIME 10
 # 17. GGA for NTRIP feedback
 setup_cmd23 = LOG USB1 GPGGARTK ONTIME 1
 
+# 18. For post-processing: raw IMU samples (every one, at the IMU rate) and the
+# INS covariances (attitude, velocity and position uncertainty)
+setup_cmd24 = LOG USB1 RAWIMUSB ONNEW
+setup_cmd25 = LOG USB1 INSCOVSB ONTIME 1
+
 # Shutdown
 shutdown_cmd1 = UNLOGALL
 
