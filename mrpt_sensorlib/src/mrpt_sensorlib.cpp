@@ -392,7 +392,8 @@ void GenericSensorNode::process_observation(const mrpt::obs::CObservation::Ptr& 
   }
   stamp_last_obs_ = tNow;
   obs_count_++;
-  diag_updater_.force_update();
+  // Diagnostics go out at the updater period, not once per observation: a
+  // high-rate sensor would flood /diagnostics.
 
   // generic MRPT observation object:
   if (!publish_mrpt_obs_topic_.empty())

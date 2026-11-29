@@ -418,6 +418,21 @@ ros2 launch mrpt_sensor_gnss_novatel mrpt_sensor_gnss_novatel.launch.py \
 
 ```
 
+**Initial INS azimuth on slow vehicles.** SPAN aligns a MEMS IMU (e.g. the ADIS-16488 of the
+SPAN-IGM-A1) with a kinematic alignment from the GNSS course, but only above `SETALIGNMENTVEL`
+(1.15 m/s minimum on OEM6). Otherwise it needs `SETINITAZIMUTH`, and an INS started with a wrong
+azimuth and a small sigma (e.g. from a magnetometer) may never recover. With
+`init_azimuth_from_gnss_course:=true`, the node sends the course of a straight forward drive with
+RTK fixed instead: once the INS reports `INS_ALIGNING`, drive forward in a straight line for at least
+`gnss_course_min_distance` (3 m) and stop. After 1 s still, the node sends
+`SETINITAZIMUTH <course> <gnss_course_azimuth_std_deg>`. Keep the vehicle still, with no turning,
+until the alignment completes (~30 s). Give it `external_imu_topic` (any `sensor_msgs/Imu`: its gyros
+reject turns) and `gnss_course_odometry_topic` (`nav_msgs/Odometry`: rejects driving backward). It
+requires the SPAN +Y axis forward (no Z angle in `novatel_veh_body_rotation`).
+
+The node also logs the raw IMU samples (`~/novatel/rawimus`, every sample) and the INS covariances
+(`~/novatel/inscovs`, 1 Hz) for post-processing.
+
 <details>
   <summary>Launch arguments</summary>
 
