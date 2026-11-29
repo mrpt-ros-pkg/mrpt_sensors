@@ -186,6 +186,10 @@ struct GnssCourseTracker
   Point still_ref;  // position where it started standing still
   bool waiting_logged = false;
   bool ready_logged = false;
+  double ready_log_time = 0;  // [s, wall clock] of the last "course ready" log
+  double last_fixed_time = 0;  // [s, wall clock] of the last RTK fixed epoch
+  std::string last_discard;  // why the last straight track (>= 1 m) was discarded
+  double last_discard_time = 0;  // [s, wall clock]
 
   // Gyro rotation, integrated continuously from the external IMU:
   GyroTurn gyro;
@@ -543,12 +547,24 @@ void updateGnssCourse(
   {
     return;  // a long enough gap of RTK fixed epochs resets the track below
   }
+  // Discards the track, keeping the reason (for diagnostics) if it was >= 1 m:
+  const auto discard = [&c, now](const char* reason)
+  {
+    if (c.track.size() > 1 && trackLength(c.track) >= 1.0)
+    {
+      c.last_discard = reason;
+      c.last_discard_time = now;
+    }
+    c.reset();
+  };
+
   const double t = bestpos.fields.header.week * 604800.0 + bestpos.fields.header.ms_in_week * 1e-3;
   if (!c.track.empty() && t - c.last_t > MAX_GAP)
   {
-    c.reset();
+    discard("RTK fixed lost");
   }
   c.last_t = t;
+  c.last_fixed_time = now;
 
   const bool gyro_ok = !state.gnss_course_use_gyro || now - c.gyro_rx_time < MAX_SENSOR_AGE;
   const bool odom_ok = !state.gnss_course_use_odometry || now - c.odom_rx_time < MAX_SENSOR_AGE;
@@ -589,7 +605,7 @@ void updateGnssCourse(
     RCLCPP_WARN_THROTTLE(
         logger, throttle_clock, 10000, "GNSS course: no recent %s data, track discarded",
         gyro_ok ? "odometry" : "external IMU");
-    c.reset();
+    discard(gyro_ok ? "no odometry data" : "no external IMU data");
     return;
   }
 
@@ -610,7 +626,7 @@ void updateGnssCourse(
   {
     if (state.gnss_course_use_odometry && c.odom_speed < MIN_FORWARD_SPEED)
     {
-      c.reset();  // driving backward or turning in place
+      discard("not driving forward");  // backward, or turning in place
       return;
     }
     c.track.push_back(p);
@@ -627,15 +643,30 @@ void updateGnssCourse(
   }
 
   // Keep only the newest straight part, with no turn since its first point:
-  while (c.track.size() > 1 && (maxLateralDeviation(c.track) > state.gnss_course_max_lateral ||
-                                turnBetweenDeg(c.track.front().turn, c.gyro) > MAX_TURN_DEG ||
-                                trackLength(c.track) > MAX_TRACK_LENGTH))
+  const bool was_valid = c.course_valid;
+  bool turned = false;
+  while (c.track.size() > 1)
   {
+    if (turnBetweenDeg(c.track.front().turn, c.gyro) > MAX_TURN_DEG)
+    {
+      turned = true;
+    }
+    else if (
+        maxLateralDeviation(c.track) <= state.gnss_course_max_lateral &&
+        trackLength(c.track) <= MAX_TRACK_LENGTH)
+    {
+      break;
+    }
     c.track.pop_front();
   }
   c.course_valid = c.track.size() > 1 && trackLength(c.track) >= state.gnss_course_min_distance;
   if (!c.course_valid)
   {
+    if (was_valid)
+    {
+      c.last_discard = turned ? "turned" : "path not straight";
+      c.last_discard_time = now;
+    }
     c.ready_logged = false;
     return;
   }
@@ -646,13 +677,14 @@ void updateGnssCourse(
   {
     c.course_deg += 360.0;
   }
-  if (!c.ready_logged)
+  if (!c.ready_logged && now - c.ready_log_time > 10.0)
   {
     RCLCPP_INFO(
         logger, "GNSS course ready (%.1f m straight track, %.1f deg): stop and keep still",
         trackLength(c.track), c.course_deg);
-    c.ready_logged = true;
+    c.ready_log_time = now;
   }
+  c.ready_logged = true;
 
   // Send once stopped for STILL_TIME, right after the track:
   if (c.still_since < 0 || t - c.still_since < STILL_TIME)
@@ -662,7 +694,7 @@ void updateGnssCourse(
   if (c.still_since - c.track.back().t > MAX_STOP_DELAY)
   {
     RCLCPP_INFO(logger, "GNSS course: the stop came too late after the track, drive again");
-    c.reset();
+    discard("stopped too late");
     return;
   }
 
@@ -1068,6 +1100,84 @@ void ntripDiagnostics(
   stat.add("Receiver position type", state.position_type);
   stat.add("Receiver correction age (s)", state.diff_age);
   stat.add("Receiver base station ID", state.base_station_id);
+}
+
+// Progress of the initial INS azimuth from the GNSS course, as the next thing
+// the operator must do. "Step" is one of: waiting_ins, waiting_rtk, drive, stop,
+// keep_still, aligned.
+void gnssCourseDiagnostics(
+    diagnostic_updater::DiagnosticStatusWrapper& stat, NovatelNodeState& state)
+{
+  using diagnostic_msgs::msg::DiagnosticStatus;
+
+  std::lock_guard<std::mutex> lock(state.mutex);
+  const auto& c = state.gnss_course;
+  const double now = mrpt::Clock::nowDouble();
+  const double length = c.track.size() > 1 ? trackLength(c.track) : 0.0;
+  const auto ins = state.last_ins_status;
+  const bool aligning = ins == InsStatus::INS_ALIGNING || ins == InsStatus::INS_WAITING_AZIMUTH;
+  const bool aligned = ins == InsStatus::INS_ALIGNMENT_COMPLETE ||
+                       ins == InsStatus::INS_SOLUTION_GOOD || ins == InsStatus::INS_HIGH_VARIANCE ||
+                       ins == InsStatus::INS_SOLUTION_FREE;
+
+  std::string step;
+  if (aligned)
+  {
+    step = "aligned";
+    if (c.has_sent)
+    {
+      stat.summaryf(
+          DiagnosticStatus::OK, "INS aligned (azimuth %.1f deg from the GNSS course)",
+          c.sent_course_deg);
+    }
+    else
+    {
+      stat.summary(DiagnosticStatus::OK, "INS aligned");
+    }
+  }
+  else if (!aligning)
+  {
+    step = "waiting_ins";
+    stat.summaryf(
+        DiagnosticStatus::OK, "Waiting for the INS to start aligning (%s)", insStatusToString(ins));
+  }
+  else if (state.azimuth_sent)
+  {
+    step = "keep_still";
+    stat.summaryf(
+        DiagnosticStatus::WARN, "Azimuth %.1f deg sent %.0f s ago: keep still, no turning",
+        c.sent_course_deg, now - c.sent_wall_time);
+  }
+  else if (now - c.last_fixed_time > 1.0)
+  {
+    step = "waiting_rtk";
+    stat.summary(DiagnosticStatus::WARN, "Waiting for RTK fixed to take the course");
+  }
+  else if (!c.course_valid)
+  {
+    step = "drive";
+    stat.summaryf(
+        DiagnosticStatus::WARN, "Drive forward in a straight line: %.1f of %.1f m", length,
+        state.gnss_course_min_distance);
+  }
+  else
+  {
+    step = "stop";
+    stat.summaryf(
+        DiagnosticStatus::WARN, "Course ready (%.1f deg): stop and keep still", c.course_deg);
+  }
+
+  stat.add("Step", step);
+  stat.add("INS status", insStatusToString(ins));
+  stat.add("Track length (m)", length);
+  stat.add("Required length (m)", state.gnss_course_min_distance);
+  stat.add("Course (deg)", c.course_valid ? c.course_deg : -1.0);
+  stat.add("Sent azimuth (deg)", c.has_sent ? c.sent_course_deg : -1.0);
+  stat.add("Seconds since sent", c.has_sent ? now - c.sent_wall_time : -1.0);
+  stat.add("Last discard", c.last_discard);
+  stat.add("Seconds since last discard", c.last_discard.empty() ? -1.0 : now - c.last_discard_time);
+  stat.add("Gyro check", state.gnss_course_use_gyro);
+  stat.add("Odometry check", state.gnss_course_use_odometry);
 }
 
 }  // anonymous namespace
@@ -1718,6 +1828,10 @@ int main(int argc, char** argv)
               logger,
               "No 'gnss_course_odometry_topic': driving backward goes undetected (180 deg error)");
         }
+        node->diagnostics().add(
+            "INS azimuth from GNSS course",
+            [&state](diagnostic_updater::DiagnosticStatusWrapper& stat)
+            { gnssCourseDiagnostics(stat, state); });
       }
     }
 
