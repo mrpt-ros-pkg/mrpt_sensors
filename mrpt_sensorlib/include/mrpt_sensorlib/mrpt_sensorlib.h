@@ -43,8 +43,6 @@
 #include <mrpt/io/CFileGZOutputStream.h>
 #include <mrpt/math/TPose3D.h>
 #include <mrpt/obs/obs_frwds.h>
-#include <tf2_ros/static_transform_broadcaster.h>
-#include <tf2_ros/transform_broadcaster.h>
 
 //
 #include <functional>
@@ -63,6 +61,8 @@
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/magnetic_field.hpp>
 #include <sensor_msgs/msg/nav_sat_fix.hpp>
+#include <tf2_ros/static_transform_broadcaster.hpp>
+#include <tf2_ros/transform_broadcaster.hpp>
 
 namespace mrpt_sensors
 {
